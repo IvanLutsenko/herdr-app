@@ -11,7 +11,8 @@ use crate::{
 };
 use smallvec::SmallVec;
 use std::{
-    collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice, time::Duration,
+    collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice, sync::Arc,
+    time::Duration,
 };
 
 #[expect(missing_docs)]
@@ -65,6 +66,8 @@ pub struct Scene {
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
+    // HERDR: animated images step through their frames' tiles without a redraw.
+    image_animations: Vec<ImageAnimation>,
 }
 
 #[expect(missing_docs)]
@@ -84,6 +87,7 @@ impl Scene {
         self.surfaces.clear();
         self.native_views.clear();
         self.animations.clear();
+        self.image_animations.clear();
     }
 
     /// Inserts a sprite that [`Self::advance_animations`] keeps moving. The
@@ -100,6 +104,26 @@ impl Scene {
         }
     }
 
+    /// HERDR: inserts an image sprite that [`Self::advance_animations`] steps
+    /// through its frames.
+    pub(crate) fn insert_animated_image(
+        &mut self,
+        mut sprite: PolychromeSprite,
+        animation: ImageAnimation,
+    ) {
+        sprite.animation = SpriteAnimationId(self.image_animations.len() as u32);
+        if self.try_insert_primitive(sprite.into()) {
+            self.image_animations.push(animation);
+        }
+    }
+
+    /// HERDR: every frame tile an animated image in this scene may show.
+    pub(crate) fn image_animation_tiles(&self) -> impl Iterator<Item = &AtlasTile> {
+        self.image_animations
+            .iter()
+            .flat_map(|animation| animation.tiles.iter())
+    }
+
     /// How long the window may wait between presents of this scene while only
     /// its animations need a frame: `None` when nothing in it animates, and
     /// zero when an animation wants every frame.
@@ -112,6 +136,7 @@ impl Scene {
                     .min_frame_interval()
                     .unwrap_or_default()
             })
+            .chain(self.image_animations.iter().map(ImageAnimation::min_frame_interval))
             .min()
     }
 
@@ -125,6 +150,11 @@ impl Scene {
             let pose = animation.transformation.at(elapsed);
             sprite.transformation = pose.into_matrix(animation.center, animation.scale_factor);
             sprite.color = animation.base_color.opacity(pose.alpha_factor());
+        }
+        for animation in &self.image_animations {
+            if let Some(sprite) = self.polychrome_sprites.get_mut(animation.sprite_index) {
+                sprite.tile = animation.tiles[animation.frame_at(elapsed)];
+            }
         }
     }
 
@@ -293,6 +323,11 @@ impl Scene {
                             prev_scene.animations.get(sprite.animation.0 as usize)
                     {
                         self.insert_animated_sprite(*sprite, *animation);
+                    } else if let Primitive::PolychromeSprite(sprite) = primitive
+                        && let Some(animation) =
+                            prev_scene.image_animations.get(sprite.animation.0 as usize)
+                    {
+                        self.insert_animated_image(*sprite, animation.clone());
                     } else {
                         self.insert_primitive(primitive.clone());
                     }
@@ -328,6 +363,14 @@ impl Scene {
         if !self.animations.is_empty() {
             for (index, sprite) in self.monochrome_sprites.iter().enumerate() {
                 if let Some(animation) = self.animations.get_mut(sprite.animation.0 as usize) {
+                    animation.sprite_index = index;
+                }
+            }
+        }
+        if !self.image_animations.is_empty() {
+            for (index, sprite) in self.polychrome_sprites.iter().enumerate() {
+                if let Some(animation) = self.image_animations.get_mut(sprite.animation.0 as usize)
+                {
                     animation.sprite_index = index;
                 }
             }
@@ -1149,13 +1192,74 @@ impl From<SubpixelSprite> for Primitive {
 #[expect(missing_docs)]
 pub struct PolychromeSprite {
     pub order: DrawOrder,
-    pub pad: u32,
+    /// HERDR: was padding; an animated image's index in its scene.
+    pub animation: SpriteAnimationId,
     pub tile: AtlasTile,
     pub grayscale: PaddedBool32,
     pub opacity: f32,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     pub corner_radii: Corners<ScaledPixels>,
+}
+
+/// HERDR: the frames an animated image's sprite shows in turn, on the app's
+/// synced animation clock, so the scene can be presented again without being
+/// redrawn.
+#[derive(Clone, Debug)]
+pub(crate) struct ImageAnimation {
+    /// One tile per frame.
+    tiles: Arc<[AtlasTile]>,
+    /// When each frame ends, from the start of the loop.
+    ends: Arc<[Duration]>,
+    /// When frame 0 first showed, on the synced animation clock.
+    start: Duration,
+    sprite_index: usize,
+}
+
+impl ImageAnimation {
+    /// `tiles` and `delays` per frame (at least one), frame 0 at `start`.
+    pub(crate) fn new(
+        tiles: Vec<AtlasTile>,
+        delays: impl IntoIterator<Item = Duration>,
+        start: Duration,
+    ) -> Self {
+        let ends = delays
+            .into_iter()
+            .scan(Duration::ZERO, |end, delay| {
+                *end += delay;
+                Some(*end)
+            })
+            .collect();
+        Self {
+            tiles: tiles.into(),
+            ends,
+            start,
+            sprite_index: usize::MAX,
+        }
+    }
+
+    pub(crate) fn frame_at(&self, elapsed: Duration) -> usize {
+        let total = self.ends.last().map_or(0, Duration::as_nanos);
+        if total == 0 {
+            return 0;
+        }
+        let at = elapsed.saturating_sub(self.start).as_nanos() % total;
+        self.ends
+            .partition_point(|end| end.as_nanos() <= at)
+            .min(self.tiles.len() - 1)
+    }
+
+    /// Half the shortest delay, so a present lands in every frame even when
+    /// presents snap to the display's vsync.
+    fn min_frame_interval(&self) -> Duration {
+        let mut start = Duration::ZERO;
+        self.ends
+            .iter()
+            .map(|&end| end - std::mem::replace(&mut start, end))
+            .min()
+            .unwrap_or_default()
+            / 2
+    }
 }
 
 impl From<PolychromeSprite> for Primitive {

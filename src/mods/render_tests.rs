@@ -1597,17 +1597,18 @@ fn animated_images_advance_with_explicit_and_implicit_ids(cx: &mut TestAppContex
         draw(context);
         assert!(context.update(|window, _| window.is_window_active()));
         assert_eq!(data.frame_count(), 2);
-        assert!(context.update(|window, _| window.has_image_frame_atlas_entry(&data, 0)));
-        assert!(!context.update(|window, _| window.has_image_frame_atlas_entry(&data, 1)));
-        // GPUI's image clock is wall time, not the test executor's clock.
-        std::thread::sleep(Duration::from_millis(25));
-        draw(context);
-        assert!(context.update(|window, _| window.has_image_frame_atlas_entry(&data, 1)), "the next animation frame must paint (explicit id: {explicit})");
-        assert!(context.update(|window, _| window.has_image_frame_atlas_entry(&data, 0)));
-        std::thread::sleep(Duration::from_millis(25));
-        draw(context);
+        // The window steps the frames itself: both are in the atlas, and the
+        // shown one changes with the animation clock without another draw.
         assert!(context.update(|window, _| window.has_image_frame_atlas_entry(&data, 0)));
         assert!(context.update(|window, _| window.has_image_frame_atlas_entry(&data, 1)));
+        let mut frame_after = |ms| {
+            context.executor().advance_clock(Duration::from_millis(ms));
+            context.update(|window, cx| window.present_image_frame(&data, cx)).unwrap()
+        };
+        let (first, animated) = frame_after(0);
+        assert!(animated, "a mod image must animate in the scene (explicit id: {explicit})");
+        assert_eq!(frame_after(20), (1 - first, true));
+        assert_eq!(frame_after(20), (first, true));
         context.update(|window, cx| { window.replace_root(cx, |_, _| Empty); });
         context.deactivate_window();
     }

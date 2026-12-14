@@ -19,7 +19,7 @@ use crate::{
     Point, PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams,
     RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
     SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
-    SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription,
+    ImageAnimation, SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription,
     SystemWindowTab, SystemWindowTabController, TabStopMap, Task, TextInputConfiguration,
     TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
     TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
@@ -3982,12 +3982,15 @@ impl Window {
         self.next_frame.finish(&mut self.rendered_frame);
         // HERDR: Cached paint ranges can reuse image sprites without calling paint_image.
         // Retire atlas tiles only after neither live scene references them, and prune idle assets.
+        // Frames an animated image isn't showing yet are live too.
         let current_image_tiles: FxHashSet<_> = self
             .next_frame
             .scene
             .polychrome_sprites
             .iter()
-            .map(|sprite| (sprite.tile.texture_id, sprite.tile.tile_id.0))
+            .map(|sprite| &sprite.tile)
+            .chain(self.next_frame.scene.image_animation_tiles())
+            .map(|tile| (tile.texture_id, tile.tile_id.0))
             .collect();
         let mut live_image_tiles = current_image_tiles.clone();
         live_image_tiles.extend(
@@ -3995,7 +3998,9 @@ impl Window {
                 .scene
                 .polychrome_sprites
                 .iter()
-                .map(|sprite| (sprite.tile.texture_id, sprite.tile.tile_id.0)),
+                .map(|sprite| &sprite.tile)
+                .chain(self.rendered_frame.scene.image_animation_tiles())
+                .map(|tile| (tile.texture_id, tile.tile_id.0)),
         );
         self.image_tiles.retain(|params, (tile, image)| {
             let key = (tile.texture_id, tile.tile_id.0);
@@ -5616,7 +5621,7 @@ impl Window {
 
             self.next_frame.scene.insert_primitive(PolychromeSprite {
                 order: 0,
-                pad: 0,
+                animation: SpriteAnimationId::NONE,
                 grayscale: false.into(),
                 bounds,
                 corner_radii: Default::default(),
@@ -5738,6 +5743,35 @@ impl Window {
         frame_index: usize,
         grayscale: bool,
     ) -> Result<()> {
+        self.paint_image_frames(bounds, image_bounds, corner_radii, data, Ok(frame_index), grayscale)
+    }
+
+    /// HERDR: Like [`Self::paint_image`], showing every frame of `data` in turn at
+    /// the frames' delays, from frame 0 at `start` on the synced animation clock.
+    /// The window steps the frames before every present, so the view isn't
+    /// re-rendered to advance them. Every frame is uploaded to the atlas.
+    pub fn paint_animated_image(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        image_bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        data: Arc<RenderImage>,
+        start: Duration,
+        grayscale: bool,
+    ) -> Result<()> {
+        self.paint_image_frames(bounds, image_bounds, corner_radii, data, Err(start), grayscale)
+    }
+
+    /// Paints `Ok(frame_index)`, or every frame as an animation starting at `Err(start)`.
+    fn paint_image_frames(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        image_bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        data: Arc<RenderImage>,
+        frame_index: Result<usize, Duration>,
+        grayscale: bool,
+    ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
         let visible_bounds = bounds.intersect(&image_bounds);
@@ -5754,6 +5788,63 @@ impl Window {
         if visible_bounds_snapped.intersect(&content_mask.bounds).is_empty() {
             return Ok(());
         }
+        let frames = match frame_index {
+            Ok(frame_index) => frame_index..frame_index + 1,
+            Err(_) => 0..data.frame_count(),
+        };
+        let mut tiles = Vec::with_capacity(frames.len());
+        for frame_index in frames {
+            match self.image_frame_tile(&data, frame_index, visible_bounds, image_bounds) {
+                Ok(tile) => tiles.push(tile),
+                Err(error) if tiles.is_empty() => return Err(error),
+                // A frame the atlas won't take: show the first one still.
+                Err(error) => {
+                    log::error!("animated image frame {frame_index}: {error:#}");
+                    tiles.truncate(1);
+                    break;
+                }
+            }
+        }
+        let Some(&tile) = tiles.first() else {
+            return Ok(());
+        };
+
+        let corner_radii = corner_radii
+            .clamp_radii_for_quad_size(visible_bounds.size)
+            .scale(self.scale_factor());
+        let opacity = self.element_opacity();
+
+        let sprite = PolychromeSprite {
+            order: 0,
+            animation: SpriteAnimationId::NONE,
+            grayscale: grayscale.into(),
+            bounds: visible_bounds_snapped,
+            content_mask,
+            corner_radii,
+            tile,
+            opacity,
+        };
+        if let Err(start) = frame_index
+            && tiles.len() > 1
+        {
+            let delays = (0..tiles.len()).map(|frame_index| crate::frame_delay(&data, frame_index));
+            self.next_frame
+                .scene
+                .insert_animated_image(sprite, ImageAnimation::new(tiles, delays, start));
+        } else {
+            self.next_frame.scene.insert_primitive(sprite);
+        }
+        Ok(())
+    }
+
+    /// Uploads a frame of `data` and returns its tile, cropped to `visible_bounds`.
+    fn image_frame_tile(
+        &mut self,
+        data: &Arc<RenderImage>,
+        frame_index: usize,
+        visible_bounds: Bounds<Pixels>,
+        image_bounds: Bounds<Pixels>,
+    ) -> Result<AtlasTile> {
         let params = RenderImageParams {
             image_id: data.id,
             frame_index,
@@ -5771,9 +5862,9 @@ impl Window {
                 )))
             })?
             .expect("Callback above only returns Some");
-        self.image_tiles.insert(params, (tile, Some(data)));
+        self.image_tiles.insert(params, (tile, Some(data.clone())));
 
-        let sub_tile = if visible_bounds == image_bounds {
+        Ok(if visible_bounds == image_bounds {
             tile
         } else {
             let x_offset_ratio =
@@ -5811,25 +5902,7 @@ impl Window {
                 },
                 ..tile
             }
-        };
-
-        let content_mask = self.snapped_content_mask();
-        let corner_radii = corner_radii
-            .clamp_radii_for_quad_size(visible_bounds.size)
-            .scale(self.scale_factor());
-        let opacity = self.element_opacity();
-
-        self.next_frame.scene.insert_primitive(PolychromeSprite {
-            order: 0,
-            pad: 0,
-            grayscale: grayscale.into(),
-            bounds: visible_bounds_snapped,
-            content_mask,
-            corner_radii,
-            tile: sub_tile,
-            opacity,
-        });
-        Ok(())
+        })
     }
 
     /// Paint a surface into the scene for the next frame at the current z-index.
@@ -5884,6 +5957,24 @@ impl Window {
     pub fn has_image_frame_atlas_entry(&self, data: &RenderImage, frame_index: usize) -> bool {
         self.sprite_atlas
             .contains(&RenderImageParams { image_id: data.id, frame_index }.into())
+    }
+
+    /// HERDR: Steps the rendered scene's animations as a present would, and
+    /// returns the frame of `data` it shows: `(frame, animated)`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn present_image_frame(&mut self, data: &RenderImage, cx: &App) -> Option<(usize, bool)> {
+        self.advance_scene_animations(cx);
+        self.rendered_frame
+            .scene
+            .polychrome_sprites
+            .iter()
+            .find_map(|sprite| {
+                self.image_tiles.iter().find_map(|(params, (tile, _))| {
+                    (params.image_id == data.id
+                        && (tile.texture_id, tile.tile_id) == (sprite.tile.texture_id, sprite.tile.tile_id))
+                        .then_some((params.frame_index, sprite.animation != SpriteAnimationId::NONE))
+                })
+            })
     }
 
     /// Returns whether every frame of an image is present in the sprite atlas.

@@ -252,12 +252,17 @@ struct ImgState {
     frame_index: usize,
     last_frame_time: Option<Instant>,
     started_loading: Option<(Instant, Task<()>)>,
+    /// HERDR: when a scene animation started, on the synced animation clock.
+    animation_start: Option<Duration>,
 }
 
 /// The image layout state between frames
 pub struct ImgLayoutState {
     data: Option<Arc<RenderImage>>,
     frame_index: usize,
+    /// HERDR: paint every frame as a scene animation, from frame 0 at this time.
+    animate: bool,
+    animation_start: Duration,
     replacement: Option<AnyElement>,
 }
 
@@ -283,6 +288,8 @@ impl Element for Img {
         let mut layout_state = ImgLayoutState {
             data: None,
             frame_index: 0,
+            animate: false,
+            animation_start: Duration::ZERO,
             replacement: None,
         };
 
@@ -292,6 +299,7 @@ impl Element for Img {
                     frame_index: 0,
                     last_frame_time: None,
                     started_loading: None,
+                    animation_start: None,
                 })
             });
 
@@ -329,16 +337,31 @@ impl Element for Img {
                             layout_state.data = Some(data.clone());
                             let frame_count = data.frame_count();
                             let max_frame_index = frame_count.saturating_sub(1);
+                            // HERDR: the window steps the frames of an animation that fits
+                            // the budget, without the view being drawn again; frozen on its
+                            // first frame while the window is inactive.
+                            layout_state.animate = global_id.is_some()
+                                && frame_count > 1
+                                && window.is_window_active()
+                                && !cx.reduce_motion()
+                                && fits_scene_animation(&data);
 
                             if let Some(state) = &mut state {
                                 state.frame_index = state.frame_index.min(max_frame_index);
-                                if frame_count > 1 && !cx.reduce_motion() {
+                                if layout_state.animate {
+                                    state.frame_index = 0;
+                                    state.last_frame_time = None;
+                                    let now = cx.background_executor().now()
+                                        - cx.synced_animation_epoch;
+                                    layout_state.animation_start =
+                                        *state.animation_start.get_or_insert(now);
+                                } else if frame_count > 1 && !cx.reduce_motion() {
                                     if window.is_window_active() {
                                         let current_time = Instant::now();
                                         if let Some(last_frame_time) = state.last_frame_time {
                                             let elapsed = current_time - last_frame_time;
                                             let frame_duration =
-                                                Duration::from(data.delay(state.frame_index));
+                                                frame_delay(&data, state.frame_index);
 
                                             if elapsed >= frame_duration {
                                                 state.frame_index =
@@ -354,6 +377,9 @@ impl Element for Img {
                                     }
                                 } else {
                                     state.last_frame_time = None;
+                                }
+                                if !layout_state.animate {
+                                    state.animation_start = None;
                                 }
                                 state.started_loading = None;
                                 frame_index = state.frame_index;
@@ -394,6 +420,7 @@ impl Element for Img {
                             }
 
                             if global_id.is_some()
+                                && !layout_state.animate
                                 && data.frame_count() > 1
                                 && window.is_window_active()
                                 && !cx.reduce_motion()
@@ -499,16 +526,29 @@ impl Element for Img {
                         .object_fit
                         .get_bounds(bounds, data.size(layout_state.frame_index));
                     let corner_radii = style.corner_radii.to_pixels(window.rem_size());
-                    window
-                        .paint_image(
-                            bounds,
-                            new_bounds,
-                            corner_radii,
-                            data,
-                            layout_state.frame_index,
-                            self.style.grayscale,
-                        )
-                        .log_err();
+                    if layout_state.animate {
+                        window
+                            .paint_animated_image(
+                                bounds,
+                                new_bounds,
+                                corner_radii,
+                                data,
+                                layout_state.animation_start,
+                                self.style.grayscale,
+                            )
+                            .log_err();
+                    } else {
+                        window
+                            .paint_image(
+                                bounds,
+                                new_bounds,
+                                corner_radii,
+                                data,
+                                layout_state.frame_index,
+                                self.style.grayscale,
+                            )
+                            .log_err();
+                    }
                 } else if let Some(replacement) = &mut layout_state.replacement {
                     replacement.paint(window, cx);
                 }
@@ -593,6 +633,30 @@ impl ImageSource {
             ImageSource::Image(data) => cx.has_asset::<AssetLogger<ImageDecoder>>(data),
         }
     }
+}
+
+/// HERDR: an animation whose frames all fit in the sprite atlas at once. A
+/// bigger one is advanced by drawing its view again for each frame, which
+/// keeps one frame in the atlas.
+const SCENE_ANIMATION_MAX_BYTES: usize = 16 << 20;
+
+/// HERDR: how long frame `index` shows. Browsers play delays of 10 ms or less
+/// at 100 ms; so does this.
+pub(crate) fn frame_delay(data: &RenderImage, index: usize) -> Duration {
+    let delay = Duration::from(data.delay(index));
+    if delay <= Duration::from_millis(10) {
+        Duration::from_millis(100)
+    } else {
+        delay
+    }
+}
+
+fn fits_scene_animation(data: &RenderImage) -> bool {
+    let bytes: usize = (0..data.frame_count())
+        .filter_map(|frame| data.as_bytes(frame))
+        .map(<[u8]>::len)
+        .sum();
+    bytes <= SCENE_ANIMATION_MAX_BYTES
 }
 
 // HERDR: lazy animation frame decoder keyed by the still RenderImage id.

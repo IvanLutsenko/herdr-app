@@ -6898,6 +6898,78 @@ mod tests {
     }
 
     #[gpui::test]
+    fn animated_images_step_frames_without_drawing_their_view(cx: &mut TestAppContext) {
+        use gpui::{Styled as _, img};
+        use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
+        struct Animation { image: Arc<gpui::RenderImage>, renders: Rc<Cell<usize>> }
+        impl Render for Animation {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                div().child(img(gpui::ImageSource::Render(self.image.clone())).id("animation").size_4())
+            }
+        }
+        // 50, 100 and 100 ms: browsers play a delay this short at 100 ms.
+        let animation = |side| Arc::new(gpui::RenderImage::new([50, 100, 0].into_iter().map(|ms| {
+            image::Frame::from_parts(image::RgbaImage::from_pixel(side, side, image::Rgba([ms as u8, 0, 0, 255])), 0, 0, image::Delay::from_numer_denom_ms(ms, 1))
+        }).collect::<smallvec::SmallVec<[_; 1]>>()));
+        let small = animation(2);
+        // Three frames of 1300² BGRA pixels are over the 16 MiB the scene holds.
+        let big = animation(1300);
+        for (image, active, reduce_motion) in [(&small, true, false), (&small, false, false), (&small, true, true), (&big, true, false)] {
+            let image = image.clone();
+            let animates = active && !reduce_motion && Arc::ptr_eq(&image, &small);
+            cx.update(|cx| cx.set_reduce_motion(reduce_motion));
+            // Mid-loop on the app's animation clock: a new image still starts on frame 0.
+            cx.executor().advance_clock(Duration::from_millis(70));
+            let renders = Rc::new(Cell::new(0));
+            let (_, context) = cx.add_window_view({
+                let (image, renders) = (image.clone(), renders.clone());
+                move |_, _| Animation { image, renders }
+            });
+            if active {
+                context.update(|window, _| window.activate_window());
+            } else {
+                context.deactivate_window();
+            }
+            context.run_until_parked();
+            let drawn = renders.get();
+            let frame_after = |context: &mut gpui::VisualTestContext, ms| {
+                context.executor().advance_clock(Duration::from_millis(ms));
+                context.update(|window, cx| {
+                    window.simulate_next_frame(cx);
+                    window.present_image_frame(&image, cx).unwrap()
+                })
+            };
+            let frames: Vec<_> = [0, 50, 99, 1, 100].into_iter().map(|ms| frame_after(context, ms)).collect();
+            if animates {
+                assert_eq!(frames, [(0, true), (1, true), (1, true), (2, true), (0, true)]);
+                assert!((0..3).all(|frame| context.update(|window, _| window.has_image_frame_atlas_entry(&image, frame))));
+                assert_eq!(renders.get(), drawn, "stepping frames must not draw the view");
+                // Losing activation draws the window again, on the first frame.
+                context.deactivate_window();
+                context.run_until_parked();
+                assert_eq!(frame_after(context, 50), (0, false));
+            } else if active && !reduce_motion {
+                // Too big for the scene: one frame at a time, as before.
+                assert!(frames.iter().all(|&(_, animated)| !animated));
+                assert!(!context.update(|window, _| window.has_image_frame_atlas_entry(&image, 2)));
+                // It steps by drawing its view again, on wall time.
+                std::thread::sleep(Duration::from_millis(60));
+                context.update(|window, cx| {
+                    window.simulate_next_frame(cx);
+                    window.draw(cx).clear(cx);
+                });
+                assert_eq!(frame_after(context, 0), (1, false));
+                assert!(renders.get() > drawn);
+            } else {
+                assert_eq!(frames, [(0, false); 5], "an inactive window or reduced motion holds the first frame");
+                assert_eq!(renders.get(), drawn);
+            }
+        }
+        cx.update(|cx| cx.set_reduce_motion(false));
+    }
+
+    #[gpui::test]
     fn image_tiles_wait_for_both_scenes_before_retiring(cx: &mut TestAppContext) {
         use std::sync::Arc;
         let context = cx.add_empty_window();
